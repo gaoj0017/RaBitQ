@@ -151,69 +151,126 @@ void IVFRN<D, B>::fast_scan(ResultHeap &KNNs, float &distK, uint32_t k, \
     constexpr uint32_t SIZE = 32;
     uint32_t it = len / SIZE;
     uint32_t remain = len - it * SIZE;
-    uint32_t nblk_remain = (remain + 31) / 32;
+
+    const __m256 v_sqr_y = _mm256_set1_ps(sqr_y);
+    const __m256 v_vl    = _mm256_set1_ps(vl);
+    const __m256 v_width = _mm256_set1_ps(width);
+    const __m256 v_sumq  = _mm256_set1_ps(sumq);
+    const __m256 v_y     = _mm256_set1_ps(y);
+    __m256 v_distK       = _mm256_set1_ps(distK);
+
+    auto eval_and_prune_8 = [&](__m256 v_res, const Factor *fac8, float *data8, uint32_t *id8) {
+        const float *f = reinterpret_cast<const float *>(fac8);
+        __m256 a0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(f + 0)),  _mm_loadu_ps(f + 16), 1);
+        __m256 a1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(f + 4)),  _mm_loadu_ps(f + 20), 1);
+        __m256 a2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(f + 8)),  _mm_loadu_ps(f + 24), 1);
+        __m256 a3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(f + 12)), _mm_loadu_ps(f + 28), 1);
+
+        __m256 t0 = _mm256_unpacklo_ps(a0, a1);
+        __m256 t1 = _mm256_unpackhi_ps(a0, a1);
+        __m256 t2 = _mm256_unpacklo_ps(a2, a3);
+        __m256 t3 = _mm256_unpackhi_ps(a2, a3);
+
+        __m256 v_sqr_x = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 v_error = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+        __m256 v_ppc   = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 v_ip    = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+
+        __m256 t_base = _mm256_add_ps(_mm256_add_ps(v_sqr_x, v_sqr_y), _mm256_mul_ps(v_ppc, v_vl));
+        __m256 t_ip   = _mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(v_res, v_sumq), v_ip), v_width);
+        __m256 v_low  = _mm256_sub_ps(_mm256_add_ps(t_base, t_ip), _mm256_mul_ps(v_y, v_error));
+
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(v_low, v_distK, _CMP_LT_OQ));
+        if (__builtin_expect(mask != 0, 0)) {
+            float PORTABLE_ALIGN32 low8[8];
+            _mm256_store_ps(low8, v_low);
+            do {
+                int lane = __builtin_ctz(static_cast<unsigned>(mask));
+                mask &= mask - 1;
+                if (low8[lane] < distK) {
+                    float gt_dist = sqr_dist<D>(query, data8 + static_cast<size_t>(lane) * D);
+                    if (gt_dist < distK) {
+                        KNNs.emplace(gt_dist, id8[lane]);
+                        if (KNNs.size() > k) KNNs.pop();
+                        if (KNNs.size() == k) {
+                            distK = KNNs.top().first;
+                            v_distK = _mm256_set1_ps(distK);
+                        }
+                    }
+                }
+            } while (mask);
+        }
+    };
     
     while(it --){
-        float low_dist[SIZE];
-        float *ptr_low_dist = &low_dist[0];
-        uint16_t PORTABLE_ALIGN32 result[SIZE];
-        accumulate<B>((SIZE / 32), packed_code, LUT, result);
+        __m256i dis0, dis1;
+        accumulate_one_block_regs<B>(packed_code, LUT, dis0, dis1);
         packed_code += SIZE * B / 8;
 
-        for(int i=0;i<SIZE;i++){
-            float tmp_dist = (ptr_fac -> sqr_x) + sqr_y + ptr_fac -> factor_ppc * vl + (result[i]-sumq) * (ptr_fac -> factor_ip) * width;
-            float error_bound = y * (ptr_fac -> error);
-            *ptr_low_dist = tmp_dist - error_bound;
-            ptr_fac ++;
-            ptr_low_dist ++;
-        }
-        ptr_low_dist = &low_dist[0];
-        for(int j=0;j<SIZE;j++){
-            if(*ptr_low_dist < distK){
-                
-                float gt_dist = sqr_dist<D>(query, data);
-                // cerr << *ptr_low_dist << " " << gt_dist << endl;
-                if(gt_dist < distK){
-                    KNNs.emplace(gt_dist, *id);
-                    if(KNNs.size() > k) KNNs.pop();
-                    if(KNNs.size() == k)distK = KNNs.top().first;
-                }
-            }
-            data += D;
-            ptr_low_dist++;
-            id++;
-        }
+        __m256 r0 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis0)));
+        __m256 r1 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(dis0, 1)));
+        __m256 r2 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis1)));
+        __m256 r3 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(dis1, 1)));
+
+        eval_and_prune_8(r0, ptr_fac + 0,  data + 0 * D,  id + 0);
+        eval_and_prune_8(r1, ptr_fac + 8,  data + 8 * D,  id + 8);
+        eval_and_prune_8(r2, ptr_fac + 16, data + 16 * D, id + 16);
+        eval_and_prune_8(r3, ptr_fac + 24, data + 24 * D, id + 24);
+
+        ptr_fac += SIZE;
+        data += SIZE * D;
+        id += SIZE;
     }
     
-    {
-        float low_dist[SIZE];
-        float *ptr_low_dist = &low_dist[0];
-        uint16_t PORTABLE_ALIGN32 result[SIZE];
-        accumulate<B>(nblk_remain, packed_code, LUT, result);
+    if(remain > 0){
+        __m256i dis0, dis1;
+        accumulate_one_block_regs<B>(packed_code, LUT, dis0, dis1);
 
-        for(int i=0;i<remain;i++){
-            float tmp_dist = (ptr_fac -> sqr_x) + sqr_y + ptr_fac -> factor_ppc * vl + (result[i] - sumq) * ptr_fac -> factor_ip * width;
-            float error_bound = y * (ptr_fac -> error);
-            
-            // ***********************************************************************************************
-            *ptr_low_dist = tmp_dist - error_bound;
-            ptr_fac ++;
-            ptr_low_dist ++;
+        uint32_t offset = 0;
+        if(remain >= 8){
+            __m256 r0 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis0)));
+            eval_and_prune_8(r0, ptr_fac, data, id);
+            ptr_fac += 8;
+            data += 8 * D;
+            id += 8;
+            offset = 8;
         }
-        ptr_low_dist = &low_dist[0];
-        for(int i=0;i<remain;i++){
-            if(*ptr_low_dist < distK){
-                
-                float gt_dist = sqr_dist<D>(query, data);
-                if(gt_dist < distK){
-                    KNNs.emplace(gt_dist, *id);
-                    if(KNNs.size() > k) KNNs.pop();
-                    if(KNNs.size() == k)distK = KNNs.top().first;
+        if(remain >= 16){
+            __m256 r1 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(dis0, 1)));
+            eval_and_prune_8(r1, ptr_fac, data, id);
+            ptr_fac += 8;
+            data += 8 * D;
+            id += 8;
+            offset = 16;
+        }
+        if(remain >= 24){
+            __m256 r2 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis1)));
+            eval_and_prune_8(r2, ptr_fac, data, id);
+            ptr_fac += 8;
+            data += 8 * D;
+            id += 8;
+            offset = 24;
+        }
+        if(offset < remain){
+            uint16_t PORTABLE_ALIGN32 result[SIZE];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(result + 0), dis0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(result + 16), dis1);
+            for(uint32_t i=offset;i<remain;i++){
+                float tmp_dist = (ptr_fac -> sqr_x) + sqr_y + ptr_fac -> factor_ppc * vl + (result[i] - sumq) * ptr_fac -> factor_ip * width;
+                float error_bound = y * (ptr_fac -> error);
+                float low_dist = tmp_dist - error_bound;
+                if(low_dist < distK){
+                    float gt_dist = sqr_dist<D>(query, data);
+                    if(gt_dist < distK){
+                        KNNs.emplace(gt_dist, *id);
+                        if(KNNs.size() > k) KNNs.pop();
+                        if(KNNs.size() == k) distK = KNNs.top().first;
+                    }
                 }
+                ptr_fac ++;
+                data += D;
+                id++;
             }
-            data += D;
-            ptr_low_dist++;
-            id++;
         }
     }
 }
@@ -232,7 +289,17 @@ ResultHeap IVFRN<D, B>::search(float* query, float* rd_query, uint32_t k, uint32
         centroid_dist[i].second = i;
         ptr_c += B;
     }
-    std::partial_sort(centroid_dist, centroid_dist + nprobe, centroid_dist + numC);
+    // For small nprobe (<= numC / 32), heap-based partial_sort rejects most centroids
+    // in a single comparison; for larger nprobe, nth_element + sort avoids O(C log nprobe)
+    // heap sifts while producing the identical sorted prefix (cluster IDs are unique).
+    if(nprobe <= numC / 32){
+        std::partial_sort(centroid_dist, centroid_dist + nprobe, centroid_dist + numC);
+    } else {
+        if(nprobe < numC){
+            std::nth_element(centroid_dist, centroid_dist + nprobe, centroid_dist + numC);
+        }
+        std::sort(centroid_dist, centroid_dist + nprobe);
+    }
 
     // ===========================================================================================================
     // Scan the first nprobe clusters.
